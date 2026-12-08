@@ -1071,3 +1071,19 @@ palette catalog already carried `sky` and `terrain` kinds that no grid used.
   same (grid ids, bulk buttons, flag names). The interaction was also checked by
   hand in headless Chrome: pool toggles, hover focus, pinned mode, clash note,
   and the saved `config.json`.
+
+## Opening files from `preview` and `gallery --open`
+
+- **No shell in the launch path.** Windows used `cmd /C start "" <path>`, which
+  re-parses the path with cmd rules (`&`, `|`, `^`) and runs whatever `start`
+  resolves. It now runs `explorer.exe <absolute path>`, so the path is one argv
+  entry. `explorer.exe` returns a nonzero exit code even on success, so the
+  spawn result is the only thing checked.
+- **Check before opening, not after.** `checked_open_target` requires an
+  existing regular file and an extension from a short allowlist, then makes the
+  path absolute so an opener cannot read it as a flag. The allowlist is images
+  for `preview` and html for the gallery export. The check runs on every
+  platform, so a URL-shaped string is not handed to `xdg-open` either.
+- **Extension, not content sniffing.** Sniffing would cost a read for no gain
+  here: the opener picks a handler from the extension anyway.
+

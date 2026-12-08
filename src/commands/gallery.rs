@@ -20,7 +20,7 @@ pub(crate) fn gallery(args: GalleryArgs) -> Result<ExitCode, Box<dyn std::error:
         util::write(path, html)?;
         let written = util::canonical_or_original(path);
         if args.open {
-            open_path(&written)?;
+            open_path(&written, super::HTML_EXTENSIONS)?;
         }
         html_path = Some(written);
     }
