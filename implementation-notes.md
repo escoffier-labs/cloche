@@ -1144,3 +1144,8 @@ palette catalog already carried `sky` and `terrain` kinds that no grid used.
   tool attach an image only when its bytes sniff as one. Both are separate
   follow-ups.
 
+- **MCP and studio keep the default roots only.** The MCP `latest` and `gallery`
+  tools and the studio preview take no `--root`, so a capture taken with a
+  custom `outDir` is not found through them. Adding a `root` argument would let
+  an agent point discovery anywhere, so it was left out; the capture result
+  already returns the paths.
