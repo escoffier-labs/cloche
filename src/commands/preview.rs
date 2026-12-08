@@ -25,7 +25,7 @@ pub(crate) fn preview(args: PreviewArgs) -> Result<ExitCode, Box<dyn std::error:
             )?
         }
     };
-    open_path(&path)?;
+    open_path(&path, super::IMAGE_EXTENSIONS)?;
     Ok(ExitCode::SUCCESS)
 }
 

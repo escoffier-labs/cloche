@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **Hardened how `preview` and `gallery --open` hand files to the desktop.**
+  On Windows the file now opens through `explorer.exe` with the path as a single
+  argument instead of `cmd /C start`. Before anything is opened, the path must be
+  an existing regular file with an expected extension (`png`, `jpg`, `jpeg` or
+  `webp` for `preview`, `html` or `htm` for `gallery --open`). Other targets,
+  including executables, scripts and URL-shaped strings, are refused with an
+  error. The same check applies to `xdg-open` and `gio open` on Linux.
+
 ## [0.8.0] - 2026-11-27
 
 ### Added
