@@ -312,6 +312,7 @@ If you would rather see the backdrops than read their names:
 cloche studio              # http://127.0.0.1:4317
 cloche studio --port 0     # let the OS pick a port
 cloche studio --print-url  # print the URL as JSON and exit
+cloche studio --host 0.0.0.0 --allow-remote  # reachable from the network, no auth
 ```
 
 A local page showing the space, gradient, pattern, sky, and terrain backdrops,
@@ -326,9 +327,16 @@ choice to the seed.
 The hero preview uses your newest capture, so the page will display whatever you
 last screenshotted. Worth knowing before you screen-share it.
 
-It binds to `127.0.0.1` by default and has no authentication, because anything
-that can reach the port can rewrite your styling config. `--host` widens that:
-only use it on a network you trust.
+It binds to `127.0.0.1` by default and has no authentication. Every request
+must carry a `Host` that names the server (`127.0.0.1`, `localhost` or `[::1]`
+with the port), a request with a foreign `Origin` is refused, and saving needs a
+JSON POST from the page's own origin, so a web page you visit cannot read or
+change anything through the port. Refused requests get a 403.
+
+`--host` with a non-loopback address is refused unless you also pass
+`--allow-remote`. On a reachable address anyone on the network can rewrite your
+styling config and fetch a render of your newest screenshot and the file paths
+on this machine, so only use it on a network you trust.
 
 ## Command Reference
 

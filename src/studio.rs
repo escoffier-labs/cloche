@@ -4,7 +4,10 @@
 //! same config `capture` and `polish` read, and over [`polish::render_backdrop`]
 //! for its swatches. It writes `config.json` on the machine it runs on, so it
 //! binds to loopback by default and there is no authentication: treat the bind
-//! address as the security boundary.
+//! address as the security boundary. Every request is also checked for a `Host`
+//! (and, when sent, `Origin`) that names this server, and a POST must be JSON
+//! from the page's own origin, so a web page the user happens to visit cannot
+//! read or write through the loopback port.
 //!
 //! The HTTP handling here is deliberately small and hand-rolled rather than a
 //! dependency. It serves one page and four JSON/PNG endpoints, and handles each
@@ -16,10 +19,14 @@ use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
 use std::io::Write;
+use std::net::IpAddr;
 use std::net::TcpListener;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use clap::Args;
@@ -34,7 +41,14 @@ use crate::polish;
 /// procedural space scene is painted per pixel.
 const MIN_SIZE: u32 = 8;
 const MAX_SIZE: u32 = 2048;
-/// One request should not be able to hold the accept loop open forever.
+/// Upper bound on `w * h` for one backdrop render (about 1.5 megapixels). Each
+/// side may still reach `MAX_SIZE`, but not both at once.
+const MAX_PIXELS: u64 = 1_500_000;
+/// Handlers that may run at once. More connections than this are answered with
+/// a quick 503 instead of getting a thread, so idle sockets cannot pile up.
+const MAX_CONNECTIONS: usize = 16;
+/// The request line and all headers together may not exceed this. It is
+/// enforced while reading, so a line with no newline cannot grow without bound.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Browsers pre-open sockets and then sit on them without sending anything.
@@ -48,10 +62,15 @@ pub struct StudioArgs {
     /// Port to listen on. 0 asks the OS for a free one.
     #[arg(long, default_value_t = 4317)]
     pub port: u16,
-    /// Address to bind. Defaults to loopback; the page can write your config,
-    /// so only widen this on a network you trust.
+    /// Address to bind. Defaults to loopback. A non-loopback address needs
+    /// `--allow-remote`: anyone who can reach the port can rewrite your styling
+    /// config and fetch a render of your newest screenshot and the paths on this
+    /// machine, with no authentication.
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    /// Allow `--host` to be a non-loopback address. Only on a network you trust.
+    #[arg(long)]
+    pub allow_remote: bool,
     /// Print the URL and exit instead of serving. Useful for scripts.
     #[arg(long)]
     pub print_url: bool,
@@ -70,9 +89,41 @@ struct StudioState {
     warnings: Vec<String>,
 }
 
+/// Whether `host` is a loopback bind, or an error when it is not and
+/// `--allow-remote` was not passed.
+fn bind_is_loopback(host: &str, allow_remote: bool) -> Result<bool, String> {
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !loopback && !allow_remote {
+        return Err(format!(
+            "refusing to bind studio to non-loopback address {host}: anyone who can reach the \
+             port could rewrite your styling config and fetch a render of your newest \
+             screenshot. Pass --allow-remote if you really mean it"
+        ));
+    }
+    Ok(loopback)
+}
+
+/// What every request is checked against.
+#[derive(Debug, Clone)]
+struct Policy {
+    port: u16,
+    /// Bound to loopback, so only loopback names are accepted in `Host`.
+    loopback: bool,
+}
+
 pub fn run(args: StudioArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let loopback = bind_is_loopback(&args.host, args.allow_remote)?;
     let listener = TcpListener::bind((args.host.as_str(), args.port))?;
-    let url = format!("http://{}/", listener.local_addr()?);
+    let local = listener.local_addr()?;
+    let url = format!("http://{local}/");
+    let policy = Policy {
+        port: local.port(),
+        loopback,
+    };
 
     if args.print_url {
         println!(
@@ -86,25 +137,55 @@ pub fn run(args: StudioArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
 
     eprintln!("cloche studio: {url}");
     eprintln!("editing {}", config::path().display());
+    if !loopback {
+        eprintln!(
+            "warning: studio is reachable from the network and has no authentication; \
+             it serves a render of your newest screenshot and local file paths"
+        );
+    }
     eprintln!("stop with ctrl-c");
 
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
-            // A thread per connection: the page asks for dozens of swatches at
-            // once and browsers open several sockets in parallel, so serving
-            // them strictly in turn makes the page load one image at a time.
-            // One bad client should not end the session either.
-            Ok(stream) => {
-                std::thread::spawn(move || {
-                    if let Err(err) = serve(stream) {
-                        eprintln!("studio: {err}");
-                    }
-                });
-            }
+            Ok(stream) => dispatch(stream, &policy, &active, MAX_CONNECTIONS),
             Err(err) => eprintln!("studio: connection failed: {err}"),
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Releases a handler slot when the handler thread ends, however it ends.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Hand a connection to its own thread, unless `max` handlers are already
+/// running. A thread per connection: the page asks for dozens of swatches at
+/// once and browsers open several sockets in parallel, so serving them strictly
+/// in turn makes the page load one image at a time. The cap keeps a flood of
+/// sockets from turning that into unbounded threads; the overflow gets a 503
+/// and is closed.
+fn dispatch(mut stream: TcpStream, policy: &Policy, active: &Arc<AtomicUsize>, max: usize) {
+    if active.fetch_add(1, Ordering::SeqCst) >= max {
+        active.fetch_sub(1, Ordering::SeqCst);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = write_response(&mut stream, Response::error(503, "too many connections"));
+        return;
+    }
+    let slot = Slot(Arc::clone(active));
+    let policy = policy.clone();
+    // One bad client should not end the session either.
+    std::thread::spawn(move || {
+        let _slot = slot;
+        if let Err(err) = serve(stream, &policy) {
+            eprintln!("studio: {err}");
+        }
+    });
 }
 
 struct Response {
@@ -129,15 +210,92 @@ impl Response {
     }
 }
 
-fn serve(mut stream: TcpStream) -> Result<(), String> {
+/// Request headers the studio acts on.
+#[derive(Debug, Default)]
+struct Head {
+    content_length: usize,
+    host: Option<String>,
+    origin: Option<String>,
+    content_type: Option<String>,
+}
+
+/// Read one line, counting it against `budget` (bytes left for the whole
+/// request head). `Ok(None)` means the head went over budget.
+fn read_head_line<R: BufRead>(
+    reader: &mut R,
+    budget: &mut usize,
+) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    // One byte over the budget is enough to know it was exceeded, and stops a
+    // line with no newline from being buffered without limit.
+    let read = reader
+        .by_ref()
+        .take(*budget as u64 + 1)
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    if read > *budget {
+        return Ok(None);
+    }
+    *budget -= read;
+    Ok(Some(line))
+}
+
+/// Check `Host`, `Origin` and, for a POST, `Content-Type` against the policy.
+/// `None` means the request may proceed; otherwise the 403 to send.
+fn check_request(method: &str, head: &Head, policy: &Policy) -> Option<Response> {
+    let forbidden = |why: &str| Some(Response::error(403, why));
+    let Some(host) = head.host.as_deref().map(str::to_ascii_lowercase) else {
+        return forbidden("missing Host header");
+    };
+    if policy.loopback {
+        let port = policy.port;
+        let allowed = [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            format!("[::1]:{port}"),
+        ];
+        if !allowed.contains(&host) {
+            return forbidden("Host not allowed");
+        }
+    }
+    // The page is served over plain http, so its origin is http://<Host>. Any
+    // other origin is a different site talking to this one.
+    let own_origin = format!("http://{host}");
+    let origin = head.origin.as_deref().map(str::to_ascii_lowercase);
+    if origin.as_ref().is_some_and(|origin| *origin != own_origin) {
+        return forbidden("cross-origin request refused");
+    }
+    if method == "POST" {
+        // A cross-site form or no-cors fetch cannot set a JSON content type
+        // without a preflight, and cannot hide its origin.
+        if origin.is_none() {
+            return forbidden("POST requires an Origin header");
+        }
+        let json = head.content_type.as_deref().is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        });
+        if !json {
+            return forbidden("POST requires Content-Type: application/json");
+        }
+    }
+    None
+}
+
+fn serve(mut stream: TcpStream, policy: &Policy) -> Result<(), String> {
     // Deadlines on both directions so a silent or stalled peer releases the
     // thread instead of holding it for the life of the process.
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
 
-    let mut line = String::new();
-    if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+    let mut budget = MAX_HEADER_BYTES;
+    let Some(line) = read_head_line(&mut reader, &mut budget)? else {
+        return write_response(&mut stream, Response::error(431, "headers too large"));
+    };
+    if line.is_empty() {
         // Peer opened a socket and never spoke. Nothing to answer.
         return Ok(());
     }
@@ -145,25 +303,33 @@ fn serve(mut stream: TcpStream) -> Result<(), String> {
         return write_response(&mut stream, Response::error(400, "malformed request line"));
     };
 
-    let mut content_length = 0usize;
-    let mut header_bytes = 0usize;
+    let mut head = Head::default();
     loop {
-        let mut header = String::new();
-        let read = reader
-            .read_line(&mut header)
-            .map_err(|e| format!("read header: {e}"))?;
-        header_bytes += read;
-        if read == 0 || header == "\r\n" || header == "\n" {
+        let Some(header) =
+            read_head_line(&mut reader, &mut budget).map_err(|e| format!("read header: {e}"))?
+        else {
+            return write_response(&mut stream, Response::error(431, "headers too large"));
+        };
+        if header.is_empty() || header == "\r\n" || header == "\n" {
             break;
         }
-        if header_bytes > MAX_HEADER_BYTES {
-            return write_response(&mut stream, Response::error(431, "headers too large"));
-        }
         if let Some(value) = header_value(&header, "content-length") {
-            content_length = value.trim().parse().unwrap_or(0);
+            head.content_length = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = header_value(&header, "host") {
+            if head.host.replace(value.to_string()).is_some() {
+                return write_response(&mut stream, Response::error(400, "duplicate Host header"));
+            }
+        } else if let Some(value) = header_value(&header, "origin") {
+            head.origin = Some(value.to_string());
+        } else if let Some(value) = header_value(&header, "content-type") {
+            head.content_type = Some(value.to_string());
         }
     }
 
+    if let Some(refusal) = check_request(&method, &head, policy) {
+        return write_response(&mut stream, refusal);
+    }
+    let content_length = head.content_length;
     if content_length > MAX_BODY_BYTES {
         return write_response(&mut stream, Response::error(413, "body too large"));
     }
@@ -404,9 +570,20 @@ fn style_from_query(query: &str) -> polish::PresentationStyle {
     style
 }
 
+/// Scale `(width, height)` down, keeping its shape, until it is at most
+/// `MAX_PIXELS` pixels. Smaller sizes pass through unchanged.
+fn fit_pixels(width: u32, height: u32) -> (u32, u32) {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= MAX_PIXELS {
+        return (width, height);
+    }
+    let scale = (MAX_PIXELS as f64 / pixels as f64).sqrt();
+    let fit = |side: u32| ((f64::from(side) * scale).floor() as u32).max(MIN_SIZE);
+    (fit(width), fit(height))
+}
+
 fn backdrop_png(query: &str) -> Result<Vec<u8>, String> {
-    let width = size_param(query, "w", 320);
-    let height = size_param(query, "h", 240);
+    let (width, height) = fit_pixels(size_param(query, "w", 320), size_param(query, "h", 240));
     png_bytes(&polish::render_backdrop(
         width,
         height,
@@ -433,10 +610,12 @@ fn write_response(stream: &mut TcpStream, response: Response) -> Result<(), Stri
     let reason = match response.status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -475,10 +654,15 @@ mod tests {
         use std::io::Write as _;
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
+        let policy = Policy {
+            port,
+            loopback: true,
+        };
         std::thread::spawn(move || {
             for stream in listener.incoming().take(5).flatten() {
+                let policy = policy.clone();
                 std::thread::spawn(move || {
-                    let _ = serve(stream);
+                    let _ = serve(stream, &policy);
                 });
             }
         });
@@ -493,7 +677,9 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("timeout");
             client
-                .write_all(b"GET /api/state HTTP/1.1\r\nHost: x\r\n\r\n")
+                .write_all(
+                    format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+                )
                 .expect("write");
             let mut response = Vec::new();
             client.read_to_end(&mut response).expect("read");
@@ -867,5 +1053,286 @@ mod tests {
             }
         }
         None
+    }
+
+    // --- request checks ---------------------------------------------------
+
+    /// Send `raw` to a one-connection studio and return what it answered.
+    fn exchange(policy_loopback: bool, raw: &[u8]) -> String {
+        use std::io::Read as _;
+        use std::io::Write as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let policy = Policy {
+            port,
+            loopback: policy_loopback,
+        };
+        let server = std::thread::spawn(move || {
+            if let Some(stream) = listener.incoming().flatten().next() {
+                let _ = serve(stream, &policy);
+            }
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let _ = client.write_all(raw);
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response);
+        let _ = server.join();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    fn status_line(response: &str) -> &str {
+        response.lines().next().unwrap_or("")
+    }
+
+    fn head(host: Option<&str>, origin: Option<&str>, content_type: Option<&str>) -> Head {
+        Head {
+            content_length: 0,
+            host: host.map(str::to_string),
+            origin: origin.map(str::to_string),
+            content_type: content_type.map(str::to_string),
+        }
+    }
+
+    fn loopback_policy() -> Policy {
+        Policy {
+            port: 4317,
+            loopback: true,
+        }
+    }
+
+    #[test]
+    fn a_foreign_host_gets_403() {
+        let response = exchange(
+            true,
+            b"GET /api/state HTTP/1.1\r\nHost: evil.example:4317\r\n\r\n",
+        );
+        assert!(status_line(&response).contains("403"), "{response}");
+        // A rebound name that happens to use the right port is still foreign.
+        let response = exchange(true, b"GET / HTTP/1.1\r\nHost: rebind.example\r\n\r\n");
+        assert!(status_line(&response).contains("403"), "{response}");
+        let response = exchange(true, b"GET / HTTP/1.1\r\n\r\n");
+        assert!(status_line(&response).contains("403"), "{response}");
+    }
+
+    #[test]
+    fn a_foreign_origin_gets_403() {
+        let policy = loopback_policy();
+        let foreign = head(
+            Some("127.0.0.1:4317"),
+            Some("http://evil.example"),
+            Some("application/json"),
+        );
+        assert_eq!(
+            check_request("GET", &foreign, &policy).expect("403").status,
+            403
+        );
+        assert_eq!(
+            check_request("POST", &foreign, &policy)
+                .expect("403")
+                .status,
+            403
+        );
+        let null_origin = head(Some("127.0.0.1:4317"), Some("null"), None);
+        assert_eq!(
+            check_request("GET", &null_origin, &policy)
+                .expect("403")
+                .status,
+            403
+        );
+        let response = exchange(
+            true,
+            b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://evil.example\r\n\r\n",
+        );
+        assert!(status_line(&response).contains("403"), "{response}");
+    }
+
+    #[test]
+    fn a_text_plain_post_gets_403() {
+        let policy = loopback_policy();
+        let plain = head(
+            Some("127.0.0.1:4317"),
+            Some("http://127.0.0.1:4317"),
+            Some("text/plain"),
+        );
+        assert_eq!(
+            check_request("POST", &plain, &policy).expect("403").status,
+            403
+        );
+        let missing = head(Some("127.0.0.1:4317"), Some("http://127.0.0.1:4317"), None);
+        assert_eq!(
+            check_request("POST", &missing, &policy)
+                .expect("403")
+                .status,
+            403
+        );
+        let form = head(
+            Some("127.0.0.1:4317"),
+            Some("http://127.0.0.1:4317"),
+            Some("application/x-www-form-urlencoded"),
+        );
+        assert_eq!(
+            check_request("POST", &form, &policy).expect("403").status,
+            403
+        );
+        // A cross-site POST with no Origin at all is refused too.
+        let no_origin = head(Some("127.0.0.1:4317"), None, Some("application/json"));
+        assert_eq!(
+            check_request("POST", &no_origin, &policy)
+                .expect("403")
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn the_page_own_requests_pass_the_checks() {
+        let policy = loopback_policy();
+        for host in [
+            "127.0.0.1:4317",
+            "localhost:4317",
+            "LOCALHOST:4317",
+            "[::1]:4317",
+        ] {
+            let get = head(Some(host), None, None);
+            assert!(check_request("GET", &get, &policy).is_none(), "{host}");
+            let origin = format!("http://{host}");
+            let post = head(
+                Some(host),
+                Some(&origin),
+                Some("application/json; charset=utf-8"),
+            );
+            assert!(check_request("POST", &post, &policy).is_none(), "{host}");
+        }
+        // Wrong port on an otherwise loopback name is not this server.
+        let other_port = head(Some("localhost:9999"), None, None);
+        assert!(check_request("GET", &other_port, &policy).is_some());
+    }
+
+    #[test]
+    fn a_remote_bind_still_ties_origin_to_host() {
+        let policy = Policy {
+            port: 4317,
+            loopback: false,
+        };
+        let get = head(Some("192.168.1.20:4317"), None, None);
+        assert!(check_request("GET", &get, &policy).is_none());
+        let same = head(
+            Some("192.168.1.20:4317"),
+            Some("http://192.168.1.20:4317"),
+            Some("application/json"),
+        );
+        assert!(check_request("POST", &same, &policy).is_none());
+        let foreign = head(
+            Some("192.168.1.20:4317"),
+            Some("http://evil.example"),
+            Some("application/json"),
+        );
+        assert!(check_request("POST", &foreign, &policy).is_some());
+    }
+
+    #[test]
+    fn a_non_loopback_host_needs_allow_remote() {
+        for host in ["0.0.0.0", "192.168.1.20", "::", "studio.example"] {
+            let err = bind_is_loopback(host, false).expect_err(host);
+            assert!(err.contains("--allow-remote"), "{err}");
+            assert_eq!(bind_is_loopback(host, true), Ok(false), "{host}");
+        }
+        for host in ["127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"] {
+            assert_eq!(bind_is_loopback(host, false), Ok(true), "{host}");
+        }
+        let args = StudioArgs {
+            port: 0,
+            host: "0.0.0.0".to_string(),
+            allow_remote: false,
+            print_url: true,
+        };
+        let err = run(args).expect_err("must refuse before binding");
+        assert!(err.to_string().contains("--allow-remote"));
+    }
+
+    #[test]
+    fn a_20_kib_header_line_gets_431() {
+        let mut raw = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX-Long: ".to_vec();
+        raw.extend(std::iter::repeat_n(b'a', 20 * 1024));
+        raw.extend_from_slice(b"\r\n\r\n");
+        let response = exchange(true, &raw);
+        assert!(status_line(&response).contains("431"), "{response}");
+    }
+
+    #[test]
+    fn a_request_line_with_no_newline_is_cut_off_at_the_cap() {
+        use std::io::Write as _;
+        // No newline anywhere: without a bounded read this would buffer until
+        // the 10 s timeout. The write half closes so the test never waits.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let policy = Policy {
+            port,
+            loopback: true,
+        };
+        let server = std::thread::spawn(move || {
+            let stream = listener.incoming().flatten().next().expect("conn");
+            let started = std::time::Instant::now();
+            let _ = serve(stream, &policy);
+            started.elapsed()
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let _ = client.write_all(&vec![b'a'; 20 * 1024]);
+        let elapsed = server.join().expect("server");
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    }
+
+    #[test]
+    fn idle_sockets_cannot_push_handlers_past_the_cap() {
+        use std::io::Read as _;
+        const CAP: usize = 4;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let policy = Policy {
+            port,
+            loopback: true,
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&active);
+        let server = std::thread::spawn(move || {
+            let mut peak = 0;
+            for stream in listener.incoming().take(100).flatten() {
+                dispatch(stream, &policy, &active, CAP);
+                peak = peak.max(active.load(Ordering::SeqCst));
+            }
+            peak
+        });
+        // 100 sockets that connect and never speak, held open.
+        let mut clients: Vec<TcpStream> = (0..100)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).expect("connect"))
+            .collect();
+        let peak = server.join().expect("server");
+        assert!(peak <= CAP, "peak {peak} over cap {CAP}");
+        assert_eq!(observed.load(Ordering::SeqCst), CAP);
+        // The overflow was told so, not left hanging.
+        let late = clients.last_mut().expect("client");
+        late.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut answer = Vec::new();
+        let _ = late.read_to_end(&mut answer);
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 503"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+
+    #[test]
+    fn backdrop_renders_are_capped_in_pixels() {
+        assert_eq!(fit_pixels(880, 610), (880, 610));
+        let (w, h) = fit_pixels(2048, 2048);
+        assert!(u64::from(w) * u64::from(h) <= MAX_PIXELS);
+        let (w, h) = fit_pixels(2048, 1024);
+        assert!(u64::from(w) * u64::from(h) <= MAX_PIXELS);
+        assert!(w > h, "keeps the shape");
+        assert!(fit_pixels(2048, 8).0 >= MIN_SIZE);
     }
 }

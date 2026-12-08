@@ -14,6 +14,15 @@ All notable changes to this project are documented here. The format follows
   `webp` for `preview`, `html` or `htm` for `gallery --open`). Other targets,
   including executables, scripts and URL-shaped strings, are refused with an
   error. The same check applies to `xdg-open` and `gio open` on Linux.
+- **Hardened `cloche studio` request handling.** Every request must now carry a
+  `Host` naming the server, a foreign `Origin` is refused, and `POST /api/config`
+  needs `Content-Type: application/json` plus a matching `Origin`; anything else
+  gets a 403. A non-loopback `--host` now needs `--allow-remote`, and the help
+  and README say what that exposes. Request heads are capped while they are read
+  (an oversized line gets 431), at most 16 connections are served at once (the
+  rest get a 503), and one backdrop render is limited to about 1.5 megapixels.
+  Scripts that POST to `/api/config` must send the JSON content type and an
+  `Origin`.
 
 ## [0.8.0] - 2026-11-27
 
