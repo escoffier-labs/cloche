@@ -25,7 +25,7 @@ All notable changes to this project are documented here. The format follows
   Scripts that POST to `/api/config` must send the JSON content type and an
   `Origin`.
 - **Hardened capture discovery.** With no `--root`, `latest`, `gallery`,
-  `preview`, `codex-turn` and the studio preview now read only the default
+  `preview` and the studio preview now read only the default
   gallery (`~/Pictures/Cloche`), no longer `/tmp` or the current directory. Name
   them with `--root` when you want them (for example `cloche latest --root /tmp`).
   An image path inside a capture sidecar is kept only when it is an existing

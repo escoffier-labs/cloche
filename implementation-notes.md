@@ -1126,7 +1126,7 @@ palette catalog already carried `sky` and `terrain` kinds that no grid used.
   who want them pass `--root`. The cost is that captures written with a custom
   `--out-dir` are no longer found by a bare `cloche latest`.
 - **Vetting lives in `read_metadata_file`**, not in the directory scan, so
-  `preview <capture.json>` and `codex-turn` get the same protection as
+  `preview <capture.json>` and `codex-payload` get the same protection as
   discovery. An image path survives only if it is an existing regular file with
   an image extension whose canonical parent is the sidecar's canonical parent.
   `..` segments and symlinks that leave the directory fail that comparison.
