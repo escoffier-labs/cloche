@@ -1086,4 +1086,36 @@ palette catalog already carried `sky` and `terrain` kinds that no grid used.
   platform, so a URL-shaped string is not handed to `xdg-open` either.
 - **Extension, not content sniffing.** Sniffing would cost a read for no gain
   here: the opener picks a handler from the extension anyway.
+## Studio request checks and bounds
+
+- **Host must be `localhost` or an IP literal, not a token.** A rebinding page
+  can only reach the server under a DNS name it controls, so refusing every
+  non-IP name defeats it without changing the printed URL. On a loopback bind
+  the IP must be loopback too. Under `--allow-remote` any IP literal is
+  accepted, so the page is opened by address, not by hostname. A startup token
+  would also work but changes how the URL is shared, so it is left out.
+- **Origin must match `Host`, and a POST must send one.** Same-origin `fetch`
+  POSTs always carry `Origin`, so the page works. A cross-site form or no-cors
+  fetch can send `text/plain` but cannot send JSON without a preflight, so both
+  the content type and origin are required. The cost: `curl` against
+  `/api/config` has to send `Origin` and the JSON type. It is not a documented API.
+- **Origin must equal `http://<Host>` in every mode.**
+- **503 over queueing.** At 16 handlers the accept loop answers 503 and closes
+  instead of waiting, because waiting would let idle sockets wedge the loop
+  again (see the idle-socket regression test). A browser opens at most six
+  connections per host, so the page stays under the cap.
+- **One deadline per request.** `IO_TIMEOUT` resets on every byte, so a client
+  sending a byte every few seconds could keep a slot for hours and 16 of them
+  would lock studio out. The reader gives each read what remains of a 30 s
+  request deadline.
+- **Early refusals drain.** A 431 is followed by a short, bounded read of what
+  the client is still sending, because closing with unread data resets the
+  connection and some stacks drop the response. The 503 for the cap does not
+  read (the accept loop must not block), so a client that already sent its
+  request may see a reset instead.
+- **Head budget is shared.** The request line and headers together get
+  `MAX_HEADER_BYTES`, enforced with `take` while reading, so a line with no
+  newline cannot grow past it.
+- **Oversize renders are scaled, not refused.** `w * h` above 1.5 MP shrinks both
+  sides keeping the shape, so a hand-built URL still gets an image.
 
