@@ -28,13 +28,16 @@ pub struct CaptureSummary {
     pub window: Option<crate::contract::WindowInfo>,
 }
 
+/// Where discovery looks when no `--root` is given: the default gallery only.
+/// The working directory and `/tmp` are not scanned unless named with `--root`,
+/// because any process can write a sidecar there and the newest one wins.
+fn default_roots() -> Vec<PathBuf> {
+    vec![crate::backends::default_gallery_dir()]
+}
+
 pub fn find_captures(roots: Vec<PathBuf>, limit: usize) -> Vec<CaptureSummary> {
     let roots = if roots.is_empty() {
-        vec![
-            crate::backends::default_gallery_dir(),
-            PathBuf::from("."),
-            PathBuf::from("/tmp"),
-        ]
+        default_roots()
     } else {
         roots
     };
@@ -143,10 +146,59 @@ fn push_sidecar(
     }
 }
 
-/// Read a flat `<stem>.json` metadata sidecar.
+/// Extensions a sidecar's image paths may have.
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+/// Keep an image path from a sidecar only when it is an existing image file in
+/// the sidecar's own directory. The path is plain data inside a file that may
+/// have been planted or shared, so it is not trusted to point anywhere else.
+/// Anything else is dropped with a warning.
+fn vet_sidecar_image(sidecar: &Path, label: &str, image: Option<ImageInfo>) -> Option<ImageInfo> {
+    let info = image?;
+    let drop_with = |why: &str| {
+        eprintln!(
+            "warning: ignoring {label} path {} in {}: {why}",
+            info.path.display(),
+            sidecar.display()
+        );
+        None
+    };
+    let has_image_extension = info
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|extension| IMAGE_EXTENSIONS.contains(&extension.as_str()));
+    if !has_image_extension {
+        return drop_with("not an image file name");
+    }
+    let (Ok(image_path), Ok(sidecar_path)) = (
+        std::fs::canonicalize(&info.path),
+        std::fs::canonicalize(sidecar),
+    ) else {
+        return drop_with("file not found");
+    };
+    if !image_path.is_file() {
+        return drop_with("not a regular file");
+    }
+    if image_path.parent() != sidecar_path.parent() {
+        return drop_with("outside the capture's own directory");
+    }
+    Some(info)
+}
+
+/// Read a flat `<stem>.json` metadata sidecar. Image paths that do not sit next
+/// to the sidecar as image files are dropped (see [`vet_sidecar_image`]).
 pub fn read_metadata_file(path: &Path) -> Result<AppshotResult, Box<dyn std::error::Error>> {
     let bytes = util::read(path)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let mut metadata: AppshotResult = serde_json::from_slice(&bytes)?;
+    metadata.image = vet_sidecar_image(path, "image", metadata.image.take());
+    metadata.presentation_image = vet_sidecar_image(
+        path,
+        "presentation image",
+        metadata.presentation_image.take(),
+    );
+    Ok(metadata)
 }
 
 /// Read a legacy folder-style capture's `metadata.json`.
@@ -350,6 +402,118 @@ mod tests {
             1,
             "parent + child roots should yield one capture, not two"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_discovery_does_not_read_tmp_or_the_working_directory() {
+        let roots = default_roots();
+        assert_eq!(roots, vec![crate::backends::default_gallery_dir()]);
+        assert!(!roots.contains(&PathBuf::from("/tmp")));
+        assert!(!roots.contains(&PathBuf::from(".")));
+    }
+
+    /// Write a sidecar in `dir` whose image points at `image`.
+    fn write_sidecar_pointing_at(dir: &Path, stem: &str, image: &Path) -> PathBuf {
+        std::fs::create_dir_all(dir).expect("create dir");
+        let metadata = AppshotResult {
+            ok: true,
+            version: "0.0.0".to_string(),
+            created_at: Utc::now(),
+            target: CaptureTarget::Active,
+            backend: None,
+            out_dir: dir.to_path_buf(),
+            image: Some(ImageInfo {
+                path: image.to_path_buf(),
+                width: Some(4),
+                height: Some(4),
+                bytes: 1,
+                mime: "image/png".to_string(),
+                detail: ImageDetail::High,
+            }),
+            presentation_image: None,
+            presentation_style: None,
+            window: None,
+            text: TextInfo::default(),
+            warnings: Vec::new(),
+            errors: Vec::new(),
+        };
+        let sidecar = dir.join(format!("{stem}.json"));
+        std::fs::write(
+            &sidecar,
+            serde_json::to_vec_pretty(&metadata).expect("json"),
+        )
+        .expect("write sidecar");
+        sidecar
+    }
+
+    #[test]
+    fn a_sidecar_image_outside_its_own_directory_is_dropped() {
+        let root = temp_root("planted-outside");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("dir");
+        let secret = elsewhere.join("secret.png");
+        std::fs::write(&secret, b"png").expect("write");
+        let gallery = root.join("gallery");
+        write_sidecar_pointing_at(&gallery, "cloche-shot-planted", &secret);
+
+        let found = find_captures(vec![gallery.clone()], 10);
+        assert_eq!(found.len(), 1, "the sidecar itself is still listed");
+        assert!(found[0].image.is_none(), "the outside path must be dropped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dotdot_path_that_leaves_the_directory_is_dropped() {
+        let root = temp_root("planted-dotdot");
+        let gallery = root.join("gallery");
+        std::fs::create_dir_all(&gallery).expect("dir");
+        std::fs::write(root.join("secret.png"), b"png").expect("write");
+        let sneaky = gallery.join("..").join("secret.png");
+        let sidecar = write_sidecar_pointing_at(&gallery, "cloche-shot-dotdot", &sneaky);
+
+        let metadata = read_metadata_file(&sidecar).expect("read");
+        assert!(metadata.image.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sidecar_pointing_at_a_non_image_file_is_dropped() {
+        let root = temp_root("planted-nonimage");
+        let gallery = root.join("gallery");
+        std::fs::create_dir_all(&gallery).expect("dir");
+        // Right directory, wrong kind of file.
+        for name in ["notes.txt", "id_ed25519", "run.exe", "shot.png.txt"] {
+            let file = gallery.join(name);
+            std::fs::write(&file, b"not an image").expect("write");
+            let sidecar = write_sidecar_pointing_at(&gallery, "cloche-shot-nonimage", &file);
+            let metadata = read_metadata_file(&sidecar).expect("read");
+            assert!(metadata.image.is_none(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_or_directory_image_path_is_dropped() {
+        let root = temp_root("planted-missing");
+        let gallery = root.join("gallery");
+        std::fs::create_dir_all(gallery.join("folder.png")).expect("dir named like an image");
+        let missing =
+            write_sidecar_pointing_at(&gallery, "cloche-shot-a", &gallery.join("gone.png"));
+        assert!(read_metadata_file(&missing).expect("read").image.is_none());
+        let folder =
+            write_sidecar_pointing_at(&gallery, "cloche-shot-b", &gallery.join("folder.png"));
+        assert!(read_metadata_file(&folder).expect("read").image.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sidecar_image_next_to_it_is_kept() {
+        let root = temp_root("kept");
+        write_flat_capture(&root, "cloche-shot-ok", Utc::now());
+        let found = find_captures(vec![root.clone()], 10);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].image.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

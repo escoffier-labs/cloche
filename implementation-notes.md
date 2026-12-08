@@ -1118,4 +1118,22 @@ palette catalog already carried `sky` and `terrain` kinds that no grid used.
   newline cannot grow past it.
 - **Oversize renders are scaled, not refused.** `w * h` above 1.5 MP shrinks both
   sides keeping the shape, so a hand-built URL still gets an image.
+## Capture discovery scope and sidecar image paths
+
+- **Default roots shrank to the gallery.** Discovery used to add `.` and `/tmp`.
+  Both are places another process can write a sidecar, and the newest
+  `createdAt` wins, so a planted file could become "the latest capture". Callers
+  who want them pass `--root`. The cost is that captures written with a custom
+  `--out-dir` are no longer found by a bare `cloche latest`.
+- **Vetting lives in `read_metadata_file`**, not in the directory scan, so
+  `preview <capture.json>` and `codex-turn` get the same protection as
+  discovery. An image path survives only if it is an existing regular file with
+  an image extension whose canonical parent is the sidecar's canonical parent.
+  `..` segments and symlinks that leave the directory fail that comparison.
+- **Dropped, not fatal.** A bad image path becomes `None` and a stderr warning;
+  the capture is still listed, so one bad field does not hide the others.
+  Extension only, no content sniffing: fixtures and some tools write stub bytes.
+- **Not done here:** a sidecar owner (uid) check, and having the MCP `latest`
+  tool attach an image only when its bytes sniff as one. Both are separate
+  follow-ups.
 

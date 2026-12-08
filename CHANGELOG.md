@@ -24,6 +24,13 @@ All notable changes to this project are documented here. The format follows
   rest get a 503), and one backdrop render is limited to about 1.5 megapixels.
   Scripts that POST to `/api/config` must send the JSON content type and an
   `Origin`.
+- **Hardened capture discovery.** With no `--root`, `latest`, `gallery`,
+  `preview`, `codex-turn` and the studio preview now read only the default
+  gallery (`~/Pictures/Cloche`), no longer `/tmp` or the current directory. Name
+  them with `--root` when you want them (for example `cloche latest --root /tmp`).
+  An image path inside a capture sidecar is kept only when it is an existing
+  image file (`png`, `jpg`, `jpeg`, `webp`) in the same directory as the sidecar;
+  anything else is dropped with a warning on stderr.
 
 ## [0.8.0] - 2026-11-27
 

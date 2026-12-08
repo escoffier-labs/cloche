@@ -384,7 +384,7 @@ cloche setup agent --client claude-code
 cloche setup verify --format json
 ```
 
-Omit `--out-dir` on capture to write into the default gallery (`~/Pictures/Cloche`).
+Omit `--out-dir` on capture to write into the default gallery (`~/Pictures/Cloche`). `gallery`, `latest` and `preview` look only there unless you pass `--root`, so captures written with `--out-dir /tmp/...` need `--root /tmp/...`.
 The old `appshots` command remains as an alias for the same code path.
 
 ## Modes
