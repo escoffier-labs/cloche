@@ -54,6 +54,10 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Browsers pre-open sockets and then sit on them without sending anything.
 /// Without a read deadline one of those idles wedges the whole server.
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// A whole request must arrive within this, however slowly it trickles in.
+/// `IO_TIMEOUT` alone resets on every byte, so a client sending one byte every
+/// few seconds could hold a handler slot for hours.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 const PAGE: &str = include_str!("studio.html");
 
@@ -111,8 +115,20 @@ fn bind_is_loopback(host: &str, allow_remote: bool) -> Result<bool, String> {
 #[derive(Debug, Clone)]
 struct Policy {
     port: u16,
-    /// Bound to loopback, so only loopback names are accepted in `Host`.
+    /// Bound to loopback, so only loopback addresses are accepted in `Host`.
     loopback: bool,
+    /// Time allowed to receive one whole request, however slowly it arrives.
+    read_deadline: Duration,
+}
+
+impl Policy {
+    fn new(port: u16, loopback: bool) -> Self {
+        Policy {
+            port,
+            loopback,
+            read_deadline: REQUEST_DEADLINE,
+        }
+    }
 }
 
 pub fn run(args: StudioArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
@@ -120,10 +136,7 @@ pub fn run(args: StudioArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind((args.host.as_str(), args.port))?;
     let local = listener.local_addr()?;
     let url = format!("http://{local}/");
-    let policy = Policy {
-        port: local.port(),
-        loopback,
-    };
+    let policy = Policy::new(local.port(), loopback);
 
     if args.print_url {
         println!(
@@ -210,6 +223,28 @@ impl Response {
     }
 }
 
+/// A stream whose reads all share one deadline. Each read gets what is left of
+/// it (capped at `IO_TIMEOUT`) as its timeout, so trickling bytes in cannot
+/// extend the total.
+struct DeadlineStream {
+    stream: TcpStream,
+    until: std::time::Instant,
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .until
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "request took too long")
+            })?;
+        self.stream.set_read_timeout(Some(left.min(IO_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
 /// Request headers the studio acts on.
 #[derive(Debug, Default)]
 struct Head {
@@ -240,6 +275,41 @@ fn read_head_line<R: BufRead>(
     Ok(Some(line))
 }
 
+/// Whether `host` (already lowercased) is an address the page can legitimately
+/// be reached at: `localhost` or an IP literal, with this server's port. Names
+/// that need DNS are refused, which is what stops DNS rebinding: the attacker's
+/// page can only reach this server under a name it controls. On a loopback bind
+/// the IP must be a loopback address too.
+fn host_allowed(host: &str, policy: &Policy) -> bool {
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        // `[::1]:4317` or `[::1]`
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        (format!("[{addr}]"), after.strip_prefix(':'))
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) => (name.to_string(), Some(port)),
+            None => (host.to_string(), None),
+        }
+    };
+    let port_ok = match port {
+        Some(port) => port.parse::<u16>().ok() == Some(policy.port),
+        // Browsers leave the port out of `Host` for the scheme default.
+        None => policy.port == 80,
+    };
+    if !port_ok {
+        return false;
+    }
+    if name == "localhost" {
+        return true;
+    }
+    match name.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => !policy.loopback || ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
 /// Check `Host`, `Origin` and, for a POST, `Content-Type` against the policy.
 /// `None` means the request may proceed; otherwise the 403 to send.
 fn check_request(method: &str, head: &Head, policy: &Policy) -> Option<Response> {
@@ -247,16 +317,8 @@ fn check_request(method: &str, head: &Head, policy: &Policy) -> Option<Response>
     let Some(host) = head.host.as_deref().map(str::to_ascii_lowercase) else {
         return forbidden("missing Host header");
     };
-    if policy.loopback {
-        let port = policy.port;
-        let allowed = [
-            format!("127.0.0.1:{port}"),
-            format!("localhost:{port}"),
-            format!("[::1]:{port}"),
-        ];
-        if !allowed.contains(&host) {
-            return forbidden("Host not allowed");
-        }
+    if !host_allowed(&host, policy) {
+        return forbidden("Host not allowed");
     }
     // The page is served over plain http, so its origin is http://<Host>. Any
     // other origin is a different site talking to this one.
@@ -284,16 +346,33 @@ fn check_request(method: &str, head: &Head, policy: &Policy) -> Option<Response>
     None
 }
 
+/// Answer, then read off (a bounded amount of) what the client is still
+/// sending before closing. Closing a socket with unread data makes the OS send
+/// a reset, and some stacks discard the response when that arrives.
+fn refuse_and_drain(stream: &mut TcpStream, response: Response) -> Result<(), String> {
+    let result = write_response(stream, response);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Read from the socket itself: what the buffered reader already holds is
+    // gone, and it is the kernel's unread bytes that cause the reset. The short
+    // timeout keeps a client that stopped sending from holding the slot.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = std::io::copy(&mut (&*stream).take(64 * 1024), &mut std::io::sink());
+    result
+}
+
 fn serve(mut stream: TcpStream, policy: &Policy) -> Result<(), String> {
     // Deadlines on both directions so a silent or stalled peer releases the
     // thread instead of holding it for the life of the process.
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut reader = BufReader::new(DeadlineStream {
+        stream: stream.try_clone().map_err(|e| e.to_string())?,
+        until: std::time::Instant::now() + policy.read_deadline,
+    });
 
     let mut budget = MAX_HEADER_BYTES;
     let Some(line) = read_head_line(&mut reader, &mut budget)? else {
-        return write_response(&mut stream, Response::error(431, "headers too large"));
+        return refuse_and_drain(&mut stream, Response::error(431, "headers too large"));
     };
     if line.is_empty() {
         // Peer opened a socket and never spoke. Nothing to answer.
@@ -308,7 +387,7 @@ fn serve(mut stream: TcpStream, policy: &Policy) -> Result<(), String> {
         let Some(header) =
             read_head_line(&mut reader, &mut budget).map_err(|e| format!("read header: {e}"))?
         else {
-            return write_response(&mut stream, Response::error(431, "headers too large"));
+            return refuse_and_drain(&mut stream, Response::error(431, "headers too large"));
         };
         if header.is_empty() || header == "\r\n" || header == "\n" {
             break;
@@ -654,10 +733,7 @@ mod tests {
         use std::io::Write as _;
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let policy = Policy {
-            port,
-            loopback: true,
-        };
+        let policy = Policy::new(port, true);
         std::thread::spawn(move || {
             for stream in listener.incoming().take(5).flatten() {
                 let policy = policy.clone();
@@ -1058,15 +1134,14 @@ mod tests {
     // --- request checks ---------------------------------------------------
 
     /// Send `raw` to a one-connection studio and return what it answered.
-    fn exchange(policy_loopback: bool, raw: &[u8]) -> String {
+    fn exchange(policy_loopback: bool, raw: &str) -> String {
         use std::io::Read as _;
         use std::io::Write as _;
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let policy = Policy {
-            port,
-            loopback: policy_loopback,
-        };
+        let policy = Policy::new(port, policy_loopback);
+        // `{port}` in the request stands for the port this server got.
+        let raw = raw.replace("{port}", &port.to_string());
         let server = std::thread::spawn(move || {
             if let Some(stream) = listener.incoming().flatten().next() {
                 let _ = serve(stream, &policy);
@@ -1076,7 +1151,7 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
-        let _ = client.write_all(raw);
+        let _ = client.write_all(raw.as_bytes());
         let mut response = Vec::new();
         let _ = client.read_to_end(&mut response);
         let _ = server.join();
@@ -1097,23 +1172,20 @@ mod tests {
     }
 
     fn loopback_policy() -> Policy {
-        Policy {
-            port: 4317,
-            loopback: true,
-        }
+        Policy::new(4317, true)
     }
 
     #[test]
     fn a_foreign_host_gets_403() {
         let response = exchange(
             true,
-            b"GET /api/state HTTP/1.1\r\nHost: evil.example:4317\r\n\r\n",
+            "GET /api/state HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n",
         );
         assert!(status_line(&response).contains("403"), "{response}");
         // A rebound name that happens to use the right port is still foreign.
-        let response = exchange(true, b"GET / HTTP/1.1\r\nHost: rebind.example\r\n\r\n");
+        let response = exchange(true, "GET / HTTP/1.1\r\nHost: rebind.example\r\n\r\n");
         assert!(status_line(&response).contains("403"), "{response}");
-        let response = exchange(true, b"GET / HTTP/1.1\r\n\r\n");
+        let response = exchange(true, "GET / HTTP/1.1\r\n\r\n");
         assert!(status_line(&response).contains("403"), "{response}");
     }
 
@@ -1144,7 +1216,7 @@ mod tests {
         );
         let response = exchange(
             true,
-            b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://evil.example\r\n\r\n",
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\n\r\n",
         );
         assert!(status_line(&response).contains("403"), "{response}");
     }
@@ -1213,10 +1285,7 @@ mod tests {
 
     #[test]
     fn a_remote_bind_still_ties_origin_to_host() {
-        let policy = Policy {
-            port: 4317,
-            loopback: false,
-        };
+        let policy = Policy::new(4317, false);
         let get = head(Some("192.168.1.20:4317"), None, None);
         assert!(check_request("GET", &get, &policy).is_none());
         let same = head(
@@ -1255,9 +1324,10 @@ mod tests {
 
     #[test]
     fn a_20_kib_header_line_gets_431() {
-        let mut raw = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:1\r\nX-Long: ".to_vec();
-        raw.extend(std::iter::repeat_n(b'a', 20 * 1024));
-        raw.extend_from_slice(b"\r\n\r\n");
+        let raw = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{{port}}\r\nX-Long: {}\r\n\r\n",
+            "a".repeat(20 * 1024)
+        );
         let response = exchange(true, &raw);
         assert!(status_line(&response).contains("431"), "{response}");
     }
@@ -1269,10 +1339,7 @@ mod tests {
         // the 10 s timeout. The write half closes so the test never waits.
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let policy = Policy {
-            port,
-            loopback: true,
-        };
+        let policy = Policy::new(port, true);
         let server = std::thread::spawn(move || {
             let stream = listener.incoming().flatten().next().expect("conn");
             let started = std::time::Instant::now();
@@ -1291,10 +1358,7 @@ mod tests {
         const CAP: usize = 4;
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let policy = Policy {
-            port,
-            loopback: true,
-        };
+        let policy = Policy::new(port, true);
         let active = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&active);
         let server = std::thread::spawn(move || {
@@ -1334,5 +1398,69 @@ mod tests {
         assert!(u64::from(w) * u64::from(h) <= MAX_PIXELS);
         assert!(w > h, "keeps the shape");
         assert!(fit_pixels(2048, 8).0 >= MIN_SIZE);
+    }
+
+    #[test]
+    fn hosts_must_be_an_ip_literal_or_localhost_on_this_port() {
+        let loopback = Policy::new(4317, true);
+        for host in [
+            "127.0.0.1:4317",
+            "127.0.0.2:4317",
+            "localhost:4317",
+            "[::1]:4317",
+        ] {
+            assert!(host_allowed(host, &loopback), "{host}");
+        }
+        for host in [
+            "evil.example:4317",
+            "127.0.0.1.evil.example:4317",
+            "localhost.:4317",
+            "127.0.0.1",
+            "127.0.0.1:9999",
+            "192.168.1.20:4317",
+            "[::ffff:192.168.1.20]:4317",
+            "[::1",
+            "",
+        ] {
+            assert!(!host_allowed(host, &loopback), "{host}");
+        }
+        // A remote bind takes any IP literal, but still no DNS names, so a
+        // rebinding page cannot reach it under a name it controls.
+        let remote = Policy::new(4317, false);
+        assert!(host_allowed("192.168.1.20:4317", &remote));
+        assert!(host_allowed("[fe80::1]:4317", &remote));
+        assert!(!host_allowed("rebind.example:4317", &remote));
+        assert!(!host_allowed("lan-name.example:4317", &remote));
+        // Port 80 is left out of `Host` by browsers.
+        assert!(host_allowed("127.0.0.1", &Policy::new(80, true)));
+    }
+
+    #[test]
+    fn a_slow_trickle_cannot_hold_a_handler_past_the_deadline() {
+        use std::io::Write as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let mut policy = Policy::new(port, true);
+        policy.read_deadline = Duration::from_millis(800);
+        let server = std::thread::spawn(move || {
+            let stream = listener.incoming().flatten().next().expect("conn");
+            let started = std::time::Instant::now();
+            let _ = serve(stream, &policy);
+            started.elapsed()
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        // One byte at a time, each well inside the per-read timeout, and never
+        // finishing the request line.
+        let trickle = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if client.write_all(b"G").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let elapsed = server.join().expect("server");
+        assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+        let _ = trickle.join();
     }
 }

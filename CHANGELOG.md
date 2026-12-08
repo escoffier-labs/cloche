@@ -15,11 +15,12 @@ All notable changes to this project are documented here. The format follows
   including executables, scripts and URL-shaped strings, are refused with an
   error. The same check applies to `xdg-open` and `gio open` on Linux.
 - **Hardened `cloche studio` request handling.** Every request must now carry a
-  `Host` naming the server, a foreign `Origin` is refused, and `POST /api/config`
+  `Host` that is `localhost` or an IP address with the server's port (a DNS name
+  is refused), a foreign `Origin` is refused, and `POST /api/config`
   needs `Content-Type: application/json` plus a matching `Origin`; anything else
   gets a 403. A non-loopback `--host` now needs `--allow-remote`, and the help
-  and README say what that exposes. Request heads are capped while they are read
-  (an oversized line gets 431), at most 16 connections are served at once (the
+  and README say what that exposes. Each request must arrive within 30 seconds, and
+  request heads are capped while they are read (an oversized line gets 431), at most 16 connections are served at once (the
   rest get a 503), and one backdrop render is limited to about 1.5 megapixels.
   Scripts that POST to `/api/config` must send the JSON content type and an
   `Origin`.
