@@ -32,6 +32,29 @@ const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 /// Extensions the gallery export may hand to the desktop opener.
 const HTML_EXTENSIONS: &[&str] = &["html", "htm"];
 
+/// Windows-only normalization for a path about to reach `explorer.exe`: drop the
+/// `\\?\` prefix that `canonicalize` adds (explorer does not take it), and refuse
+/// network (UNC) paths, which would open a connection to another host, and
+/// anything with a `:` after the drive letter, which names an NTFS alternate
+/// data stream rather than a file.
+fn windows_open_form(raw: &str) -> Result<String, String> {
+    if raw.starts_with(r"\\?\UNC\") {
+        return Err("network paths are not opened".to_string());
+    }
+    let plain = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if plain.starts_with(r"\\") || plain.starts_with("//") {
+        return Err("network paths are not opened".to_string());
+    }
+    let after_drive = match plain.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => &plain[2..],
+        _ => plain,
+    };
+    if after_drive.contains(':') {
+        return Err("paths with a stream or scheme (`:`) are not opened".to_string());
+    }
+    Ok(plain.to_string())
+}
+
 /// Check that `path` is a regular file with one of `extensions` before it goes
 /// to an opener, and return it as an absolute path. Anything else (a missing
 /// file, a directory, an executable, a script, a URL-shaped string, or a name
@@ -40,6 +63,16 @@ fn checked_open_target(
     path: &Path,
     extensions: &[&str],
 ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let normalized;
+    let path = if cfg!(windows) {
+        normalized = std::path::PathBuf::from(
+            windows_open_form(&path.to_string_lossy())
+                .map_err(|why| format!("refusing to open {}: {why}", path.display()))?,
+        );
+        normalized.as_path()
+    } else {
+        path
+    };
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -66,9 +99,12 @@ fn open_path(path: &Path, extensions: &[&str]) -> Result<(), Box<dyn std::error:
     let path = checked_open_target(path, extensions)?;
     #[cfg(target_os = "windows")]
     {
-        // The path is one argv entry for explorer.exe; it never goes through cmd.
+        use std::os::windows::process::CommandExt;
+        // The path is one argument for explorer.exe; it never goes through cmd.
+        // explorer parses its own command line and splits on commas, so the
+        // path is passed quoted. `"` cannot appear in a Windows file name.
         std::process::Command::new("explorer.exe")
-            .arg(&path)
+            .raw_arg(format!("\"{}\"", path.display()))
             .spawn()?;
         Ok(())
     }
@@ -201,6 +237,40 @@ mod tests {
                 "{target}"
             );
         }
+    }
+
+    #[test]
+    fn a_url_like_name_stays_a_file_under_the_working_tree() {
+        // `https:/x/shot.png` is a relative path with a `https:` directory. If
+        // it exists, the opener gets an absolute file path, never a URL.
+        let dir = temp_dir("open-urlish");
+        let nested = dir.join("https:").join("example.com");
+        if std::fs::create_dir_all(&nested).is_err() {
+            // Windows cannot create a directory named `https:`.
+            return;
+        }
+        let planted = touch(&nested, "shot.png");
+        let checked = checked_open_target(&planted, IMAGE_EXTENSIONS).expect("file");
+        assert!(checked.is_absolute());
+        assert!(checked.starts_with(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_open_form_strips_verbatim_and_refuses_network_and_streams() {
+        assert_eq!(
+            windows_open_form(r"\\?\C:\pics\shot.png").as_deref(),
+            Ok(r"C:\pics\shot.png")
+        );
+        assert_eq!(
+            windows_open_form(r"C:\pics\a,b.png").as_deref(),
+            Ok(r"C:\pics\a,b.png")
+        );
+        assert!(windows_open_form(r"\\attacker\share\x.png").is_err());
+        assert!(windows_open_form(r"\\?\UNC\attacker\share\x.png").is_err());
+        assert!(windows_open_form("//attacker/share/x.png").is_err());
+        assert!(windows_open_form(r"C:\pics\evil.exe:x.png").is_err());
+        assert!(windows_open_form("https://example.com/x.png").is_err());
     }
 
     #[test]
