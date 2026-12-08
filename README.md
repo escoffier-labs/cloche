@@ -105,10 +105,11 @@ cloche polish /tmp/diff.png --scene jwst --style-seed 12345
 
 See [Backdrops](#backdrops) for the other families.
 
-Preview the latest capture:
+Preview the latest capture (a bare `cloche preview` looks only in the default
+gallery, so pass the out-dir you captured to, or `--root`):
 
 ```bash
-cloche preview
+cloche preview "$OUT"
 ```
 
 Create a self-contained HTML gallery of recent Shots:

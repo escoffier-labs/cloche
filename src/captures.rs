@@ -148,47 +148,62 @@ fn push_sidecar(
 
 /// Extensions a sidecar's image paths may have.
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+/// Extension of the extracted-text file a sidecar may name.
+const TEXT_EXTENSIONS: &[&str] = &["txt"];
 
-/// Keep an image path from a sidecar only when it is an existing image file in
-/// the sidecar's own directory. The path is plain data inside a file that may
-/// have been planted or shared, so it is not trusted to point anywhere else.
-/// Anything else is dropped with a warning.
-fn vet_sidecar_image(sidecar: &Path, label: &str, image: Option<ImageInfo>) -> Option<ImageInfo> {
-    let info = image?;
-    let drop_with = |why: &str| {
+/// Whether `path`, named by `sidecar`, is an existing regular file with one of
+/// `extensions` in the sidecar's own directory. The path is plain data inside a
+/// file that may have been planted or shared, so it is not trusted to point
+/// anywhere else. A symlink is refused, and `..` segments are resolved before
+/// the directory comparison. A file that is simply gone is dropped quietly (old
+/// captures get deleted); every other refusal prints a warning.
+///
+/// This is a check at read time of the sidecar: it does not stop someone who
+/// can write the sidecar's directory from swapping the file afterwards.
+fn sidecar_file_ok(sidecar: &Path, label: &str, path: &Path, extensions: &[&str]) -> bool {
+    let refuse = |why: &str| {
         eprintln!(
             "warning: ignoring {label} path {} in {}: {why}",
-            info.path.display(),
+            path.display(),
             sidecar.display()
         );
-        None
+        false
     };
-    let has_image_extension = info
-        .path
+    let has_extension = path
         .extension()
         .and_then(|extension| extension.to_str())
         .map(str::to_ascii_lowercase)
-        .is_some_and(|extension| IMAGE_EXTENSIONS.contains(&extension.as_str()));
-    if !has_image_extension {
-        return drop_with("not an image file name");
+        .is_some_and(|extension| extensions.contains(&extension.as_str()));
+    if !has_extension {
+        return refuse(&format!("expected a {} file", extensions.join("/")));
     }
-    let (Ok(image_path), Ok(sidecar_path)) = (
-        std::fs::canonicalize(&info.path),
-        std::fs::canonicalize(sidecar),
-    ) else {
-        return drop_with("file not found");
+    let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+        return false;
     };
-    if !image_path.is_file() {
-        return drop_with("not a regular file");
+    if link_meta.file_type().is_symlink() {
+        return refuse("a symbolic link");
     }
-    if image_path.parent() != sidecar_path.parent() {
-        return drop_with("outside the capture's own directory");
+    let (Ok(file), Ok(sidecar_path)) =
+        (std::fs::canonicalize(path), std::fs::canonicalize(sidecar))
+    else {
+        return false;
+    };
+    if !file.is_file() {
+        return refuse("not a regular file");
     }
-    Some(info)
+    if file.parent() != sidecar_path.parent() {
+        return refuse("outside the capture's own directory");
+    }
+    true
 }
 
-/// Read a flat `<stem>.json` metadata sidecar. Image paths that do not sit next
-/// to the sidecar as image files are dropped (see [`vet_sidecar_image`]).
+fn vet_sidecar_image(sidecar: &Path, label: &str, image: Option<ImageInfo>) -> Option<ImageInfo> {
+    image.filter(|info| sidecar_file_ok(sidecar, label, &info.path, IMAGE_EXTENSIONS))
+}
+
+/// Read a flat `<stem>.json` metadata sidecar. Image and text paths that do not
+/// sit next to the sidecar as plain files of the expected kind are dropped (see
+/// [`sidecar_file_ok`]).
 pub fn read_metadata_file(path: &Path) -> Result<AppshotResult, Box<dyn std::error::Error>> {
     let bytes = util::read(path)?;
     let mut metadata: AppshotResult = serde_json::from_slice(&bytes)?;
@@ -198,65 +213,12 @@ pub fn read_metadata_file(path: &Path) -> Result<AppshotResult, Box<dyn std::err
         "presentation image",
         metadata.presentation_image.take(),
     );
-    Ok(metadata)
-}
-
-/// Read a legacy folder-style capture's `metadata.json`.
-pub fn read_metadata(capture_dir: &Path) -> Result<AppshotResult, Box<dyn std::error::Error>> {
-    read_metadata_file(&capture_dir.join("metadata.json"))
-}
-
-/// Resolve a capture path to its metadata sidecar.
-///
-/// Accepts:
-/// - a flat `<stem>.json` file
-/// - a directory containing legacy `metadata.json` and/or flat
-///   `cloche-shot*.json` / `appshot*.json` sidecars (newest `created_at` wins)
-pub fn resolve_metadata_path(capture: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if capture.is_file() {
-        return Ok(capture.to_path_buf());
-    }
-    if !capture.is_dir() {
-        return Err(format!("capture path does not exist: {}", capture.display()).into());
-    }
-
-    let mut candidates = Vec::new();
-    let legacy = capture.join("metadata.json");
-    if legacy.is_file()
-        && let Ok(metadata) = read_metadata_file(&legacy)
+    if let Some(text_path) = metadata.text.path.take()
+        && sidecar_file_ok(path, "text", &text_path, TEXT_EXTENSIONS)
     {
-        // Include legacy in the same newest-wins ranking so a reused out-dir
-        // with an old metadata.json does not shadow newer flat sidecars.
-        candidates.push((metadata.created_at, legacy));
+        metadata.text.path = Some(text_path);
     }
-    let entries = std::fs::read_dir(capture)?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".json") {
-            continue;
-        }
-        if !name.starts_with("cloche-shot") && !name.starts_with("appshot") {
-            continue;
-        }
-        if let Ok(metadata) = read_metadata_file(&path) {
-            candidates.push((metadata.created_at, path));
-        }
-    }
-    candidates.sort_by_key(|(created_at, _)| std::cmp::Reverse(*created_at));
-    candidates
-        .into_iter()
-        .next()
-        .map(|(_, path)| path)
-        .ok_or_else(|| {
-            format!(
-                "no capture metadata in {}: expected metadata.json or a cloche-shot*.json sidecar",
-                capture.display()
-            )
-            .into()
-        })
+    Ok(metadata)
 }
 
 #[cfg(test)]
@@ -514,6 +476,51 @@ mod tests {
         let found = find_captures(vec![root.clone()], 10);
         assert_eq!(found.len(), 1);
         assert!(found[0].image.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_sidecar_image_is_dropped() {
+        let root = temp_root("planted-symlink");
+        let gallery = root.join("gallery");
+        std::fs::create_dir_all(&gallery).expect("dir");
+        let target = root.join("secret.png");
+        std::fs::write(&target, b"png").expect("write");
+        let link = gallery.join("looks-fine.png");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let sidecar = write_sidecar_pointing_at(&gallery, "cloche-shot-link", &link);
+        assert!(read_metadata_file(&sidecar).expect("read").image.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_presentation_image_and_text_paths_are_checked_too() {
+        let root = temp_root("planted-card-text");
+        let gallery = root.join("gallery");
+        std::fs::create_dir_all(&gallery).expect("dir");
+        let outside_png = root.join("outside.png");
+        let outside_txt = root.join("outside.txt");
+        std::fs::write(&outside_png, b"png").expect("write");
+        std::fs::write(&outside_txt, b"secret").expect("write");
+        let inside_txt = gallery.join("cloche-shot-t.txt");
+        std::fs::write(&inside_txt, b"words").expect("write");
+
+        let sidecar = write_sidecar_pointing_at(&gallery, "cloche-shot-t", &outside_png);
+        let mut metadata: AppshotResult =
+            serde_json::from_slice(&std::fs::read(&sidecar).expect("read")).expect("parse");
+        metadata.presentation_image = metadata.image.clone();
+        metadata.text.path = Some(outside_txt);
+        std::fs::write(&sidecar, serde_json::to_vec(&metadata).expect("json")).expect("write");
+        let read = read_metadata_file(&sidecar).expect("read");
+        assert!(read.image.is_none());
+        assert!(read.presentation_image.is_none());
+        assert!(read.text.path.is_none());
+
+        metadata.text.path = Some(inside_txt.clone());
+        std::fs::write(&sidecar, serde_json::to_vec(&metadata).expect("json")).expect("write");
+        let read = read_metadata_file(&sidecar).expect("read");
+        assert_eq!(read.text.path, Some(inside_txt));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
