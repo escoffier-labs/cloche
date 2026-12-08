@@ -105,10 +105,11 @@ cloche polish /tmp/diff.png --scene jwst --style-seed 12345
 
 See [Backdrops](#backdrops) for the other families.
 
-Preview the latest capture:
+Preview the latest capture (a bare `cloche preview` looks only in the default
+gallery, so pass the out-dir you captured to, or `--root`):
 
 ```bash
-cloche preview
+cloche preview "$OUT"
 ```
 
 Create a self-contained HTML gallery of recent Shots:
@@ -384,7 +385,7 @@ cloche setup agent --client claude-code
 cloche setup verify --format json
 ```
 
-Omit `--out-dir` on capture to write into the default gallery (`~/Pictures/Cloche`).
+Omit `--out-dir` on capture to write into the default gallery (`~/Pictures/Cloche`). `gallery`, `latest` and `preview` look only there unless you pass `--root`, so captures written with `--out-dir /tmp/...` need `--root /tmp/...`.
 The old `appshots` command remains as an alias for the same code path.
 
 ## Modes
