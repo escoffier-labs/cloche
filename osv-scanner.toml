@@ -1,0 +1,32 @@
+# Accepted osv-scanner advisories. Each entry has a reason and expires so it gets revisited.
+# The CI job fails again on any listed advisory after its effectiveUntil date.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0190"
+effectiveUntil = 2027-01-15
+reason = "Runtime dependency (anyhow 1.0.102). Fix is 1.0.103, a lockfile bump that this CI-only change does not make. Follow-up: run cargo update for this crate."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0486"
+effectiveUntil = 2027-01-15
+reason = "Runtime dependency (rustix 1.1.4). Fix is 1.1.6, a lockfile bump that this CI-only change does not make. Follow-up: run cargo update for this crate."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-01-15
+reason = "Runtime dependency (chrono 0.4.44). No fixed release is published yet. Follow-up: re-check when a fix ships."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0649"
+effectiveUntil = 2027-01-15
+reason = "Runtime dependency (serde_json 1.0.150). Fix is 1.0.157, a lockfile bump that this CI-only change does not make. Follow-up: run cargo update for this crate."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0650"
+effectiveUntil = 2027-01-15
+reason = "Runtime dependency (serde_json 1.0.150). Fix is 1.0.157, a lockfile bump that this CI-only change does not make. Follow-up: run cargo update for this crate."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0659"
+effectiveUntil = 2027-01-15
+reason = "Runtime dependency (serde_json 1.0.150). Fix is 1.0.156, a lockfile bump that this CI-only change does not make. Follow-up: run cargo update for this crate."
